@@ -1,0 +1,121 @@
+version: "3.8"
+
+# ledgerwatch — full local stack.
+# Everything runs on one host for a portfolio build. See README.md
+# "field notes" for what changes at production scale (multi-broker
+# Kafka, RocksDB state store, separate Hive metastore DB, etc).
+#
+# Usage:
+#   docker compose up -d zookeeper kafka namenode datanode hive-metastore hive-server
+#   docker compose run --rm spark-submit          # builds and runs the streaming job
+#   python3 generator/producer.py --bootstrap-servers localhost:9092 --rate 20
+
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.0
+    environment:
+      - ZOOKEEPER_CLIENT_PORT=2181
+      - ZOOKEEPER_TICK_TIME=2000
+    ports:
+      - "2181:2181"
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    depends_on:
+      - zookeeper
+    environment:
+      - KAFKA_BROKER_ID=1
+      - KAFKA_ZOOKEEPER_CONNECT=zookeeper:2181
+      - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:9092
+      - KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=PLAINTEXT:PLAINTEXT
+      - KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT
+      - KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1
+      - KAFKA_AUTO_CREATE_TOPICS_ENABLE=true
+    ports:
+      - "9092:9092"
+
+  namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    environment:
+      - CLUSTER_NAME=ledgerwatch
+    ports:
+      - "9870:9870"
+      - "9000:9000"
+    volumes:
+      - hdfs-namenode:/hadoop/dfs/name
+
+  datanode:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    depends_on:
+      - namenode
+    environment:
+      - CORE_CONF_fs_defaultFS=hdfs://namenode:8020
+    volumes:
+      - hdfs-datanode:/hadoop/dfs/data
+
+  hive-metastore-db:
+    image: postgres:14
+    environment:
+      - POSTGRES_DB=metastore
+      - POSTGRES_USER=hive
+      - POSTGRES_PASSWORD=hive
+    volumes:
+      - hive-metastore-db:/var/lib/postgresql/data
+
+  hive-metastore:
+    image: bde2020/hive:2.3.2-postgresql-metastore
+    depends_on:
+      - hive-metastore-db
+      - namenode
+    environment:
+      - SERVICE_PRECONDITION=hive-metastore-db:5432
+    ports:
+      - "9083:9083"
+
+  hive-server:
+    image: bde2020/hive:2.3.2-postgresql-metastore
+    depends_on:
+      - hive-metastore
+    environment:
+      - SERVICE_PRECONDITION=hive-metastore:9083
+    ports:
+      - "10000:10000"
+
+  impala:
+    image: apache/kudu:impala-latest
+    depends_on:
+      - hive-metastore
+      - namenode
+    ports:
+      - "21050:21050"
+
+  spark-submit:
+    build: ./streaming
+    depends_on:
+      - kafka
+      - namenode
+      - hive-metastore
+    command: >
+      spark-submit --class ledgerwatch.FraudScoring
+      --master local[2]
+      --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1
+      /opt/app/ledgerwatch-streaming-assembly-0.1.0.jar
+      kafka:9092 transactions.raw /warehouse/scored_transactions /chk/fraud-scoring
+
+  airflow:
+    image: apache/airflow:2.9.1
+    depends_on:
+      - hive-server
+    environment:
+      - AIRFLOW__CORE__EXECUTOR=SequentialExecutor
+      - AIRFLOW__CORE__LOAD_EXAMPLES=false
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+    ports:
+      - "8080:8080"
+    command: standalone
+
+volumes:
+  hdfs-namenode:
+  hdfs-datanode:
+  hive-metastore-db:

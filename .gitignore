@@ -1,0 +1,10 @@
+target/
+project/target/
+project/project/
+*.class
+.bsp/
+*.jsonl
+__pycache__/
+.pytest_cache/
+*.pyc
+.DS_Store
